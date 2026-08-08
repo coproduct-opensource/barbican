@@ -1,0 +1,34 @@
+# barbican tool map — what the PreToolUse hook does with each tool call.
+#
+# mode:
+#   route  — deny native fs/net/exec tools and steer the agent to the mediated
+#            equivalent (v1 default). This is what makes the backend see every
+#            read AND write, so stateful IFC (lethal-trifecta) holds.
+#   decide — (future) ask the backend for allow/deny/ask per native tool.
+#   off    — pass everything through (disabled).
+mode = "route"
+backend = "nucleus"
+
+# Native Claude Code tools that must NOT execute in the harness. Each is denied
+# with a reason naming the mediated tool the agent should call instead. Keys are
+# Claude Code's built-in tool names (stable); values are the replacement named in
+# the deny reason. Read-family tools are included on purpose: a read has to flow
+# through the mediated path or the backend's taint tracker never sees it.
+[route]
+Bash = "nucleus_run"
+Read = "nucleus_read"
+Write = "nucleus_write"
+Edit = "nucleus_write"
+MultiEdit = "nucleus_write"
+NotebookEdit = "nucleus_write"
+WebFetch = "nucleus_web_fetch"
+WebSearch = "nucleus_web_search"
+Glob = "nucleus_glob"
+Grep = "nucleus_grep"
+
+# Tools always allowed through untouched: the mediated tools themselves (surfaced
+# by the nucleus MCP server, which Claude Code namespaces as `mcp__nucleus__*`)
+# and harness meta tools that touch no sandbox resource.
+[allow]
+prefixes = ["mcp__nucleus", "nucleus_"]
+exact = ["TodoWrite", "ExitPlanMode", "AskUserQuestion", "Task"]

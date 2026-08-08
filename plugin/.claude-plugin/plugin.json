@@ -1,0 +1,25 @@
+{
+  "name": "barbican",
+  "version": "0.1.0",
+  "description": "Non-bypassable mediation of Claude Code tool calls through the nucleus policy kernel. A PreToolUse hook blocks native fs/net/exec tools and steers the agent to the mediated nucleus_* tools.",
+  "author": { "name": "coproduct" },
+  "homepage": "https://github.com/coproduct-opensource/barbican",
+  "license": "MIT",
+  "keywords": ["security", "guardrails", "sandbox", "nucleus", "hooks"],
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": {
+    "nucleus": {
+      "command": "nucleus-mcp",
+      "args": [
+        "--proxy-url", "${NUCLEUS_PROXY_URL:-http://127.0.0.1:8080}",
+        "--spec", "${BARBICAN_PODSPEC}",
+        "--kernel-trace", "${BARBICAN_KERNEL_TRACE:-/tmp/nucleus-mcp-decisions.jsonl}"
+      ],
+      "env": {
+        "NUCLEUS_MCP_AUTH_SECRET": "${NUCLEUS_AUTH_SECRET}",
+        "NUCLEUS_MCP_APPROVAL_SECRET": "${NUCLEUS_APPROVAL_SECRET}",
+        "NUCLEUS_MCP_ACTOR": "claude-code"
+      }
+    }
+  }
+}

@@ -1,0 +1,2 @@
+# The built barbican-hook binary is placed here (see examples/quickstart.md).
+# Not committed — build with `cargo build --release`.

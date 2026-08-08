@@ -1,0 +1,16 @@
+[package]
+name = "barbican-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The barbican PreToolUse hook binary for Claude Code."
+
+[[bin]]
+name = "barbican-hook"
+path = "src/main.rs"
+
+[dependencies]
+barbican-core = { path = "../barbican-core" }
+anyhow = { workspace = true }

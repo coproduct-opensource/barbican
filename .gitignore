@@ -1,0 +1,4 @@
+/target
+Cargo.lock
+target/release/barbican-hook
+plugin/bin/barbican-hook

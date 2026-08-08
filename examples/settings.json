@@ -1,0 +1,17 @@
+{
+  "//": "Belt-and-suspenders. barbican's PreToolUse hook is the primary, non-bypassable control; this native-tool deny list is a SECOND layer, in case a Claude Code build ever lets a hook `deny` leak for a specific tool (see anthropics/claude-code#37210). Merge these into your project or user settings alongside installing the barbican plugin.",
+  "permissions": {
+    "deny": [
+      "Bash",
+      "Read",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit",
+      "WebFetch",
+      "WebSearch",
+      "Glob",
+      "Grep"
+    ]
+  }
+}
