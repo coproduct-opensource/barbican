@@ -1,0 +1,27 @@
+# barbican starter policy (a nucleus PodSpec).
+#
+# This is the policy the mediated nucleus_* tools are governed by. It ships
+# permissive-but-sane: the `code_review` profile plus egress limited to common
+# package registries. Tighten it for your project — e.g. `network.deny: ["0.0.0.0/0"]`
+# for an airgapped session, or a narrower profile. See the nucleus docs for the
+# full PodSpec / profile / NetworkSpec reference.
+apiVersion: nucleus/v1
+kind: Pod
+metadata:
+  name: barbican-session
+spec:
+  policy:
+    type: profile
+    name: code_review
+  network:
+    deny: []
+    dns_allow:
+      - crates.io
+      - static.crates.io
+      - index.crates.io
+      - registry.npmjs.org
+      - pypi.org
+      - files.pythonhosted.org
+      - github.com
+      - api.github.com
+      - objects.githubusercontent.com

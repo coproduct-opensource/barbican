@@ -1,10 +1,9 @@
-//! The barbican PreToolUse hook.
+//! `barbican hook` — the Claude Code PreToolUse hook.
 //!
 //! Claude Code pipes a PreToolUse JSON payload on stdin and reads the decision
-//! from stdout. This binary runs `parse -> decide -> render` and prints the
-//! decision. It is deliberately tiny and static so per-tool-call latency is
-//! sub-millisecond, and it is **fail-closed**: any error denies rather than
-//! letting the call through.
+//! from stdout. This runs `parse -> decide -> render` and prints the decision.
+//! It is deliberately tiny and static so per-tool-call latency is sub-millisecond,
+//! and **fail-closed**: any error denies rather than letting the call through.
 //!
 //! Config resolution: `$BARBICAN_CONFIG` (a TOML path) if set, otherwise the
 //! tool map compiled into the binary, so the hook works with no external file.
@@ -29,7 +28,9 @@ fn load_config() -> anyhow::Result<Config> {
     }
 }
 
-fn main() {
+/// Run the hook: stdin JSON -> decision on stdout. Always exits 0 (the decision
+/// travels in the JSON, not the exit code).
+pub fn run() {
     let adapter = ClaudeCodeAdapter;
 
     // A config that will not load is a broken deployment — deny every call it is
