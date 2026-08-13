@@ -16,10 +16,10 @@ barbican-core = { path = "../barbican-core" }
 # unifies them to one checkout. Bump the rev deliberately when the seam changes.
 dlc-d = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
 dlc-core = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
+# Runtime signature verification of the delegation leg (brick 2): a trusted root's
+# Ed25519 delegation is checked with `verify_in_keyring`.
+dlc-crypto = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
 
 [dev-dependencies]
-# Only the tests mint Ed25519 capabilities; production callers present already
-# signed credentials, so the signing crate stays out of the default build.
-dlc-crypto = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
 # The tests build a `ToolCall.input` JSON value.
 serde_json = { workspace = true }
