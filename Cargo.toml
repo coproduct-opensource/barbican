@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/barbican-core", "crates/barbican-cli", "crates/barbican-backend-dlc"]
+members = ["crates/barbican-core", "crates/barbican-cli"]
+# barbican-backend-dlc is a DETACHED crate (its own workspace): it has a git dep
+# on the private delegation_calc, kept out of this workspace so the default build
+# and CI need no credentials. Build/test it from its own directory.
+exclude = ["crates/barbican-backend-dlc"]
 
 [workspace.package]
 version = "0.1.0"

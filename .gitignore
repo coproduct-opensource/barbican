@@ -1,3 +1,6 @@
 /target
-Cargo.lock
+# Commit the root workspace lock (this workspace has only crates.io deps).
+# The detached barbican-backend-dlc has a git dep, so keep its lock out.
+/crates/barbican-backend-dlc/Cargo.lock
+/crates/barbican-backend-dlc/target
 plugin/bin/barbican
