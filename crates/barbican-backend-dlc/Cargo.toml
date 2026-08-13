@@ -1,10 +1,18 @@
+# Detached from the parent barbican workspace ON PURPOSE: this crate depends on
+# the PRIVATE delegation_calc via a git dep, and a private git dep in the
+# workspace graph would force every workspace-wide cargo command (metadata, fmt,
+# clippy) to authenticate to that repo. Isolating it keeps the parent workspace —
+# and its CI — buildable with no credentials; this crate is built/tested in its
+# own deploy-key-gated CI job.
+[workspace]
+
 [package]
 name = "barbican-backend-dlc"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/coproduct-opensource/barbican"
+rust-version = "1.82"
 description = "A barbican PolicyBackend that adjudicates agent tool calls via DLC's machine-checked capability admission (dlc_d::admission::decide, backed by the admit_joint theorem)."
 
 [dependencies]
@@ -21,5 +29,6 @@ dlc-core = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.gi
 dlc-crypto = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
 
 [dev-dependencies]
-# The tests build a `ToolCall.input` JSON value.
-serde_json = { workspace = true }
+# The tests build a `ToolCall.input` JSON value. (Literal version — this crate is
+# detached from the parent workspace, so no `workspace = true` inheritance.)
+serde_json = "1"
