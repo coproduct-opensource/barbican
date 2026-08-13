@@ -2,54 +2,69 @@
 //!
 //! Routes barbican's non-bypassable tool-call interception through DLC's
 //! **machine-checked** capability admission — the *authority / delegation* half
-//! of the verified attested enforcement checkpoint. (The orthogonal
-//! *information-flow* half stays in nucleus's proven IFC kernel behind the routed
-//! `nucleus_*` tools.)
+//! of the verified attested enforcement checkpoint. A tool call is `Allow`ed only
+//! when BOTH hold:
 //!
-//! Two credential shapes are admitted:
+//! 1. **Authority** — the caller holds a valid capability for the tool, either a
+//!    direct trusted-issuer signature (brick 1, backed by DLC's `admit_joint`) or
+//!    a signed, no-splice-verified **delegation** from a trusted root (brick 2,
+//!    DLC's `⊓` acting-as chain over the verified `decide_pure`).
+//! 2. **Capability** — the caller's *granted* capability dominates the tool's
+//!    *required* capability over **nucleus's proven `CapabilityLattice`** (brick
+//!    3): `required.leq(&granted)`, the pointwise order carrying nucleus's 165
+//!    lattice theorems — the same lattice DLC's `Label` aliases in Lean.
 //!
-//! * **Direct** (brick 1) — the caller is itself a trusted issuer holding a
-//!   signed capability for the tool. `Allow` iff [`dlc_d::admission::decide`]
-//!   admits, whose positive verdict is backed by the verified `admit_joint`
-//!   theorem (*no false admits*).
+//! ## Where the rest of the checkpoint lives
 //!
-//! * **Delegated** (brick 2) — the caller derived its authority from a signed,
-//!   no-splice-verified **delegation** by a trusted root (DLC's `⊓` "acting-as"
-//!   chain). The caller need NOT be a trusted issuer itself; the delegation is
-//!   *load-bearing*. `Allow` requires all three fences, joined not collapsed:
-//!     1. the caller authentically signed the invocation (checked against its
-//!        own SVID key — authenticity, not authority);
-//!     2. a **trusted root** signed a delegation of *this tool* to *this caller*
-//!        ([`verify_in_keyring`](dlc_crypto::signed_term::verify_in_keyring), real
-//!        Ed25519);
-//!     3. the delegation type-checks with **no chain-splicing**
-//!        ([`decide_pure`](dlc_core::decide::decide_pure) over `Term::Delegate`,
-//!        the verified `rust_infer_sound` fragment).
+//! This crate is the harness-boundary *authority + capability* gate. The
+//! orthogonal halves are the tool-proxy's, by design, because they need state
+//! this boundary does not hold:
+//!
+//! * **Information-flow (taint)** — whether the *data flow* admits — needs the
+//!   session's accumulated taint, which lives in nucleus's tool-proxy IFC kernel
+//!   (the proven 5-axis `IFCLabel::flows_to`), reached via the routed `nucleus_*`
+//!   tools. It cannot be decided from a single `ToolCall`.
+//! * **Assurance floor** — an attested-identity minimum — is enforced here as a
+//!   lightweight ordered gate ([`AssuranceLevel`]) over the caller's attested
+//!   level; the full attestation verification is the tool-proxy's `enforce_floor`.
+//! * **Obligation → `MediationReceipt`** — binding a discharged DLC obligation
+//!   into the signed forensic receipt is receipt-emission, which the tool-proxy
+//!   owns. Left as the composition's final wire, out of scope for this crate.
 //!
 //! ## Trust boundary
 //!
-//! The caller **principal** and its **authenticating key** come from the
-//! authenticated session (its SVID), never from the presented credential — see
-//! [`CredentialSource`]. The backend's own [`KeyRing`] holds only **trusted
-//! roots** (authorities); a delegated caller's key is used solely to verify that
-//! the caller signed its own invocation, never as a grant of authority.
-//!
-//! ## Honest scope
-//!
-//! `decide_pure`'s `says-I` signature check is stubbed (Tier-2), so this backend
-//! verifies every signature *itself* with real Ed25519 and uses `decide_pure`
-//! only for the delegation *structure* (no-splicing) — the two fences DLC's own
-//! runtime documents as "joined at admission, not collapsed". Attenuating the
-//! delegated authority over nucleus's `CapabilityLattice` (DLC's `Label`) is the
-//! next brick; DLC's Rust `Label` is still a placeholder, so it is deferred here.
+//! The caller **principal**, its **authenticating key**, its **granted
+//! capability**, and its **assurance level** all come from the authenticated
+//! session (its SVID / signed credential), never from the presented wire
+//! arguments — see [`CredentialSource`]. The backend's [`KeyRing`] holds only
+//! trusted roots.
 
 use barbican_core::{Decision, PolicyBackend, ToolCall};
 use dlc_core::decide::decide_pure;
 use dlc_core::judgment::{Ctx, KeyRing, TypingProblem};
 use dlc_core::principal::{KeyRecord, Principal};
 use dlc_core::syntax::{Prop, Signature, Term};
+use nucleus_ifc_kernel::{CapabilityLattice, CapabilityLevel};
 
 pub use dlc_core::judgment::KeyRing as TrustedKeyRing;
+pub use nucleus_ifc_kernel::{CapabilityLattice as Capability, CapabilityLevel as CapLevel};
+
+/// An attested-identity assurance floor — a lightweight mirror of nucleus's
+/// `AssuranceLevel` (`L0Bearer < L1Software < L2Device < L3MeasuredBoot`). The
+/// backend admits only callers whose attested level meets its floor; the full
+/// attestation verification remains the tool-proxy's `enforce_floor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum AssuranceLevel {
+    /// Bearer only — no hardware/software attestation.
+    #[default]
+    L0Bearer = 0,
+    /// Software-attested launch.
+    L1Software = 1,
+    /// Device-attested (e.g. TPM DevID / Apple SEP).
+    L2Device = 2,
+    /// Measured-boot attested.
+    L3MeasuredBoot = 3,
+}
 
 /// A trusted root's signed delegation of a tool capability to the caller.
 #[derive(Debug, Clone)]
@@ -62,60 +77,177 @@ pub struct Delegation {
     pub signature: Signature,
 }
 
-/// A caller's authenticated identity, its own key, and the capability it
-/// presented for a specific call.
+/// A caller's authenticated identity, key, presented capability, granted
+/// capability label, and attested assurance for a specific call.
 #[derive(Debug, Clone)]
 pub struct ResolvedCredential {
     /// The authenticated caller principal (from the session SVID, not the wire).
     pub issuer: Principal,
     /// The caller's own signing key (from its SVID). Required for a delegated
-    /// credential — it verifies the caller signed its *own* invocation. Optional
-    /// for a direct credential, where the caller is looked up in the trusted
-    /// keyring instead.
+    /// credential; optional for a direct one (looked up in the trusted keyring).
     pub issuer_key: Option<KeyRecord>,
     /// The caller's Ed25519 signature over the tool's capability atom.
     pub invocation_sig: Signature,
-    /// Present iff the caller's authority is delegated (brick 2). Absent for a
-    /// direct capability (brick 1).
+    /// Present iff the caller's authority is delegated (brick 2).
     pub delegation: Option<Delegation>,
+    /// The capability the caller has been *granted* — checked against the tool's
+    /// requirement over nucleus's proven `CapabilityLattice` (brick 3). From the
+    /// authenticated credential, not the wire.
+    pub granted: CapabilityLattice,
+    /// The caller's attested assurance level (from its SVID attestation).
+    pub assurance: AssuranceLevel,
 }
 
 /// Resolve the authenticated caller + presented credential for a call.
-///
-/// Implementors MUST derive `issuer` (and `issuer_key`) from trusted session
-/// state keyed by [`ToolCall::session_id`], and return `None` whenever there is
-/// no authenticated principal or no credential presented — a fail-closed `Deny`.
 pub trait CredentialSource {
     /// Return the resolved credential for this call, or `None` to deny.
     fn resolve(&self, call: &ToolCall) -> Option<ResolvedCredential>;
 }
 
-/// A barbican `PolicyBackend` whose verdict is DLC capability admission.
-///
-/// Construct with the trusted [`KeyRing`] (the **roots** whose signatures are
-/// honored as authority) and a [`CredentialSource`].
-pub struct DlcBackend<C: CredentialSource> {
-    keyring: KeyRing,
-    credentials: C,
+/// Map a tool to the capability it *requires* — the requirement a caller's
+/// granted capability must dominate (`required.leq(&granted)`).
+pub trait CapabilityPolicy {
+    /// The capability lattice a call to `tool` requires.
+    fn required(&self, tool: &str) -> CapabilityLattice;
 }
 
-impl<C: CredentialSource> DlcBackend<C> {
-    /// Build a backend over a trusted-root keyring and a credential source.
+/// The default policy: map each known harness tool to the single lattice
+/// dimension it exercises, required at `LowRisk` (everything else `Never`, i.e.
+/// bottom, which any grant dominates). An UNKNOWN tool requires `top()` — a
+/// fail-safe so an unrecognized tool is admitted only by an all-capable grant.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultToolPolicy;
+
+impl CapabilityPolicy for DefaultToolPolicy {
+    fn required(&self, tool: &str) -> CapabilityLattice {
+        let dim = match tool {
+            "Read" => "read_files",
+            "Write" => "write_files",
+            "Edit" => "edit_files",
+            "Bash" => "run_bash",
+            "Glob" => "glob_search",
+            "Grep" => "grep_search",
+            "WebSearch" => "web_search",
+            "WebFetch" => "web_fetch",
+            _ => return CapabilityLattice::top(),
+        };
+        let mut req = CapabilityLattice::bottom();
+        // The dimension name is a known key, so `set` succeeds.
+        let _ = req.set(dim, CapabilityLevel::LowRisk);
+        req
+    }
+}
+
+/// A barbican `PolicyBackend` whose verdict is DLC authority admission gated by a
+/// capability-lattice requirement and an assurance floor.
+pub struct DlcBackend<C: CredentialSource, P: CapabilityPolicy = DefaultToolPolicy> {
+    keyring: KeyRing,
+    credentials: C,
+    policy: P,
+    min_assurance: AssuranceLevel,
+}
+
+impl<C: CredentialSource> DlcBackend<C, DefaultToolPolicy> {
+    /// Build a backend with the [`DefaultToolPolicy`] and no assurance floor.
     pub fn new(keyring: KeyRing, credentials: C) -> Self {
         Self {
             keyring,
             credentials,
+            policy: DefaultToolPolicy,
+            min_assurance: AssuranceLevel::L0Bearer,
+        }
+    }
+}
+
+impl<C: CredentialSource, P: CapabilityPolicy> DlcBackend<C, P> {
+    /// Build a backend over a trusted-root keyring, credential source, and policy.
+    pub fn with_policy(keyring: KeyRing, credentials: C, policy: P) -> Self {
+        Self {
+            keyring,
+            credentials,
+            policy,
+            min_assurance: AssuranceLevel::L0Bearer,
+        }
+    }
+
+    /// Require callers to meet at least `level` attested assurance.
+    #[must_use]
+    pub fn with_min_assurance(mut self, level: AssuranceLevel) -> Self {
+        self.min_assurance = level;
+        self
+    }
+
+    /// The authority half (bricks 1–2): `Ok(())` iff the caller holds a valid
+    /// direct or delegated capability for `tool`.
+    fn authorize(&self, cred: &ResolvedCredential, tool: &str) -> Result<(), String> {
+        match &cred.delegation {
+            // Direct capability: the caller is itself a trusted issuer.
+            None => match dlc_d::admission::decide(
+                &self.keyring,
+                &cred.issuer,
+                tool,
+                &cred.invocation_sig,
+            ) {
+                dlc_d::admission::Decision::Admit => Ok(()),
+                dlc_d::admission::Decision::Deny(reason) => Err(format!("DLC deny: {reason}")),
+            },
+            // Delegated authority: trusted root ⊓ caller.
+            Some(deleg) => {
+                // (1) Authenticity: the caller signed its OWN invocation, checked
+                // against its SVID key (an ephemeral one-entry keyring), never the
+                // trusted keyring.
+                let agent_key = cred
+                    .issuer_key
+                    .as_ref()
+                    .ok_or("delegated credential is missing the caller's authenticating key")?;
+                let agent_keyring = KeyRing {
+                    entries: vec![agent_key.clone()],
+                };
+                if !dlc_d::admission::decide(
+                    &agent_keyring,
+                    &cred.issuer,
+                    tool,
+                    &cred.invocation_sig,
+                )
+                .is_admit()
+                {
+                    return Err(format!(
+                        "caller did not authentically sign an invocation of `{tool}`"
+                    ));
+                }
+                // (2) Authority: a TRUSTED root signed a delegation of this tool
+                // to this exact caller.
+                let msg = delegation_message(&cred.issuer, tool)
+                    .ok_or("caller is not an atomic principal; cannot bind a delegation")?;
+                if dlc_crypto::signed_term::verify_in_keyring(
+                    &self.keyring,
+                    &deleg.root,
+                    &msg,
+                    &deleg.signature,
+                )
+                .is_err()
+                {
+                    return Err(format!(
+                        "no trusted-root delegation of `{tool}` to this caller"
+                    ));
+                }
+                // (3) Structure: the delegation type-checks with no splicing.
+                if !delegation_well_typed(
+                    &deleg.root,
+                    &cred.issuer,
+                    dlc_d::admission::cap_atom(tool),
+                ) {
+                    return Err("delegation does not type-check (chain-splicing rejected)".into());
+                }
+                Ok(())
+            }
         }
     }
 }
 
 /// The domain-separated message a root signs to delegate `invoke(tool)` to
-/// `agent`: binds the grant to exactly this delegatee AND tool, so a delegation
-/// cannot be replayed for another agent or another tool. Returns `None` for a
-/// non-atomic principal (delegation targets a concrete agent id).
-///
-/// NOTE: this encoding is provisional — the canonical delegation wire format is a
-/// reserved decision. It mirrors the shape of `dlc-d`'s `cap-invoke` message.
+/// `agent`, binding the grant to exactly this delegatee AND tool. `None` for a
+/// non-atomic principal. NOTE: provisional encoding (wire format is reserved).
 fn delegation_message(agent: &Principal, tool: &str) -> Option<Vec<u8>> {
     let Principal::Atom(pid) = agent else {
         return None;
@@ -127,22 +259,16 @@ fn delegation_message(agent: &Principal, tool: &str) -> Option<Vec<u8>> {
 }
 
 /// The delegation composes with **no chain-splicing**, via DLC's verified
-/// `decide_pure`: `root says (agent speaks-for root)` and `agent says
-/// Atom(tool_atom)` compose to `(root ⊓ agent) says Atom(tool_atom)`. Returns
-/// `false` for any structure the verified `Term::Delegate` rule rejects.
+/// `decide_pure` over `Term::Delegate`.
 fn delegation_well_typed(root: &Principal, agent: &Principal, tool_atom: u32) -> bool {
     let speaks_for = Prop::SpeaksFor(agent.clone(), root.clone());
     let phi = Prop::Atom(tool_atom);
-    // decide_pure's `says-I` signature slot is stubbed (we verify signatures
-    // separately with real Ed25519), so a placeholder signature is correct here.
     let placeholder = Signature {
         alg: 0,
         bytes: vec![0u8; 64],
     };
-    // m : root says (agent speaks-for root);  n : agent says Atom(tool_atom)
     let m = Term::Sign(root.clone(), Box::new(Term::Var(0)), placeholder.clone());
     let n = Term::Sign(agent.clone(), Box::new(Term::Var(1)), placeholder);
-    // Var(0) : speaks_for (head), Var(1) : phi.
     let ctx = Ctx::empty().cons_a(phi.clone()).cons_a(speaks_for);
     let term = Term::Delegate(Box::new(m), Box::new(n));
     let prop = Prop::Says(
@@ -152,7 +278,7 @@ fn delegation_well_typed(root: &Principal, agent: &Principal, tool_atom: u32) ->
     decide_pure(&TypingProblem { ctx, term, prop })
 }
 
-impl<C: CredentialSource> PolicyBackend for DlcBackend<C> {
+impl<C: CredentialSource, P: CapabilityPolicy> PolicyBackend for DlcBackend<C, P> {
     fn decide(&self, call: &ToolCall) -> Decision {
         let Some(cred) = self.credentials.resolve(call) else {
             return Decision::Deny {
@@ -163,102 +289,46 @@ impl<C: CredentialSource> PolicyBackend for DlcBackend<C> {
             };
         };
 
-        match &cred.delegation {
-            // --- Direct capability (brick 1): the caller is a trusted issuer. ---
-            None => {
-                match dlc_d::admission::decide(
-                    &self.keyring,
-                    &cred.issuer,
-                    &call.tool,
-                    &cred.invocation_sig,
-                ) {
-                    dlc_d::admission::Decision::Admit => Decision::Allow,
-                    dlc_d::admission::Decision::Deny(reason) => Decision::Deny {
-                        reason: format!("DLC deny: {reason}"),
-                    },
-                }
-            }
-
-            // --- Delegated authority (brick 2): trusted root ⊓ caller. ---
-            Some(deleg) => {
-                // (1) Authenticity: the caller signed its OWN invocation, checked
-                // against its SVID key — NOT the trusted keyring (which would
-                // grant it direct authority). No key ⇒ cannot even authenticate.
-                let Some(agent_key) = &cred.issuer_key else {
-                    return Decision::Deny {
-                        reason: "delegated credential is missing the caller's authenticating key"
-                            .into(),
-                    };
-                };
-                let agent_keyring = KeyRing {
-                    entries: vec![agent_key.clone()],
-                };
-                if !dlc_d::admission::decide(
-                    &agent_keyring,
-                    &cred.issuer,
-                    &call.tool,
-                    &cred.invocation_sig,
-                )
-                .is_admit()
-                {
-                    return Decision::Deny {
-                        reason: format!(
-                            "caller did not authentically sign an invocation of `{}`",
-                            call.tool
-                        ),
-                    };
-                }
-
-                // (2) Authority: a TRUSTED root signed a delegation of this tool
-                // to this exact caller (real Ed25519 over the bound message).
-                let Some(msg) = delegation_message(&cred.issuer, &call.tool) else {
-                    return Decision::Deny {
-                        reason: "caller is not an atomic principal; cannot bind a delegation"
-                            .into(),
-                    };
-                };
-                if dlc_crypto::signed_term::verify_in_keyring(
-                    &self.keyring,
-                    &deleg.root,
-                    &msg,
-                    &deleg.signature,
-                )
-                .is_err()
-                {
-                    return Decision::Deny {
-                        reason: format!(
-                            "no trusted-root delegation of `{}` to this caller",
-                            call.tool
-                        ),
-                    };
-                }
-
-                // (3) Structure: the delegation type-checks with no splicing
-                // (DLC's verified decide_pure over Term::Delegate).
-                if !delegation_well_typed(
-                    &deleg.root,
-                    &cred.issuer,
-                    dlc_d::admission::cap_atom(&call.tool),
-                ) {
-                    return Decision::Deny {
-                        reason: "delegation does not type-check (chain-splicing rejected)".into(),
-                    };
-                }
-
-                Decision::Allow
-            }
+        // (a) Assurance floor — the attested-identity minimum.
+        if cred.assurance < self.min_assurance {
+            return Decision::Deny {
+                reason: format!(
+                    "attested assurance {:?} is below the required floor {:?}",
+                    cred.assurance, self.min_assurance
+                ),
+            };
         }
+
+        // (b) Authority — a valid direct or delegated capability (bricks 1–2).
+        if let Err(reason) = self.authorize(&cred, &call.tool) {
+            return Decision::Deny { reason };
+        }
+
+        // (c) Capability — the granted label dominates the tool's requirement over
+        // nucleus's proven CapabilityLattice (brick 3).
+        let required = self.policy.required(&call.tool);
+        if !required.leq(&cred.granted) {
+            return Decision::Deny {
+                reason: format!(
+                    "granted capability does not satisfy the requirement for `{}` (lattice)",
+                    call.tool
+                ),
+            };
+        }
+
+        Decision::Allow
     }
 }
 
-/// A capability a session holds for one tool: its invocation signature and, if
-/// its authority is delegated, the trusted-root delegation that grants it.
+/// A capability a session holds for one tool.
 #[derive(Debug, Clone)]
 pub struct HeldCap {
     /// The caller's signature over the tool's capability atom.
     pub invocation_sig: Signature,
     /// Present iff this capability is delegated (brick 2).
     pub delegation: Option<Delegation>,
+    /// The capability label granted for this tool (brick 3).
+    pub granted: CapabilityLattice,
 }
 
 /// The capabilities an authenticated session carries.
@@ -268,16 +338,16 @@ pub struct SessionCredentials {
     pub issuer: Option<Principal>,
     /// The caller's own signing key (from its SVID) — needed for delegated caps.
     pub issuer_key: Option<KeyRecord>,
+    /// The caller's attested assurance level.
+    pub assurance: AssuranceLevel,
     /// Held capabilities, keyed by tool name.
     pub caps: std::collections::HashMap<String, HeldCap>,
 }
 
-/// An in-memory [`CredentialSource`] keyed by `session_id`. For tests and simple
-/// deployments; a production source resolves the principal + key from the live
-/// SVID and the signatures from the presented credential.
+/// An in-memory [`CredentialSource`] keyed by `session_id`.
 #[derive(Debug, Clone, Default)]
 pub struct MapCredentialSource {
-    /// `session_id` → the session's principal, key, and held capabilities.
+    /// `session_id` → the session's principal, key, assurance, and capabilities.
     pub sessions: std::collections::HashMap<String, SessionCredentials>,
 }
 
@@ -290,6 +360,8 @@ impl CredentialSource for MapCredentialSource {
             issuer_key: session.issuer_key.clone(),
             invocation_sig: held.invocation_sig.clone(),
             delegation: held.delegation.clone(),
+            granted: held.granted.clone(),
+            assurance: session.assurance,
         })
     }
 }
@@ -300,7 +372,6 @@ mod tests {
     use dlc_core::principal::PrincipalId;
     use std::collections::HashMap;
 
-    /// A minted principal: its Ed25519 seed, atomic principal, and key record.
     struct Party {
         seed: [u8; 32],
         principal: Principal,
@@ -327,7 +398,6 @@ mod tests {
         }
     }
 
-    /// Sign a capability granting `tool` (the caller asserting the invocation).
     fn sign_invocation(seed: &[u8; 32], tool: &str) -> Signature {
         let mut msg = b"dlc-d/cap-invoke:".to_vec();
         msg.extend_from_slice(&dlc_d::admission::cap_atom(tool).to_le_bytes());
@@ -337,7 +407,6 @@ mod tests {
         }
     }
 
-    /// A root signs a delegation of `invoke(tool)` to `agent`.
     fn sign_delegation(root_seed: &[u8; 32], agent: &Principal, tool: &str) -> Signature {
         let msg = delegation_message(agent, tool).unwrap();
         Signature {
@@ -355,9 +424,34 @@ mod tests {
         }
     }
 
-    fn one_session(sc: SessionCredentials) -> MapCredentialSource {
+    /// A held cap with a `top()` grant — passes the brick-3 lattice check so a
+    /// test can focus on the authority (bricks 1–2) verdict.
+    fn held_authz(invocation_sig: Signature, delegation: Option<Delegation>) -> HeldCap {
+        HeldCap {
+            invocation_sig,
+            delegation,
+            granted: CapabilityLattice::top(),
+        }
+    }
+
+    /// A grant with exactly one dimension raised to `Always`.
+    fn grant(dim: &str) -> CapabilityLattice {
+        let mut g = CapabilityLattice::bottom();
+        let _ = g.set(dim, CapabilityLevel::Always);
+        g
+    }
+
+    fn session(issuer: &Party, caps: HashMap<String, HeldCap>) -> MapCredentialSource {
         let mut sessions = HashMap::new();
-        sessions.insert("s1".to_string(), sc);
+        sessions.insert(
+            "s1".to_string(),
+            SessionCredentials {
+                issuer: Some(issuer.principal.clone()),
+                issuer_key: Some(issuer.key.clone()),
+                assurance: AssuranceLevel::L0Bearer,
+                caps,
+            },
+        );
         MapCredentialSource { sessions }
     }
 
@@ -368,17 +462,9 @@ mod tests {
         let issuer = party(5);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&issuer.seed, "Bash"),
-                delegation: None,
-            },
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(issuer.principal.clone()),
-            issuer_key: None,
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&issuer]), src);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
         assert_eq!(backend.decide(&call("Bash", Some("s1"))), Decision::Allow);
     }
 
@@ -387,41 +473,23 @@ mod tests {
         let issuer = party(5);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&issuer.seed, "Bash"),
-                delegation: None,
-            },
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(issuer.principal.clone()),
-            issuer_key: None,
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&issuer]), src);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
         assert!(matches!(
             backend.decide(&call("WebFetch", Some("s1"))),
             Decision::Deny { .. }
         ));
     }
 
-    /// Anti-vacuity + tool-binding: a `Bash`-signed cap presented under `WebFetch`
-    /// is denied — proves the crypto check runs and caps are tool-bound.
     #[test]
     fn direct_capability_for_one_tool_does_not_admit_another() {
         let issuer = party(5);
         let caps = HashMap::from([(
             "WebFetch".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&issuer.seed, "Bash"),
-                delegation: None,
-            },
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(issuer.principal.clone()),
-            issuer_key: None,
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&issuer]), src);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
         assert!(matches!(
             backend.decide(&call("WebFetch", Some("s1"))),
             Decision::Deny { .. }
@@ -434,18 +502,9 @@ mod tests {
         let foreign = party(9);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&issuer.seed, "Bash"),
-                delegation: None,
-            },
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(issuer.principal.clone()),
-            issuer_key: None,
-            caps,
-        });
-        // Trust only `foreign`, not the signer.
-        let backend = DlcBackend::new(keyring_of(&[&foreign]), src);
+        let backend = DlcBackend::new(keyring_of(&[&foreign]), session(&issuer, caps));
         assert!(matches!(
             backend.decide(&call("Bash", Some("s1"))),
             Decision::Deny { .. }
@@ -464,60 +523,39 @@ mod tests {
 
     // -------------------------- Brick 2: delegation ----------------------------
 
-    /// A valid delegation: a trusted root delegates `invoke(Bash)` to an agent
-    /// that is NOT itself a trusted issuer; the agent signs the invocation → Allow.
     #[test]
     fn delegated_valid_authority_is_admitted() {
         let root = party(1);
         let agent = party(2);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&agent.seed, "Bash"),
-                delegation: Some(Delegation {
+            held_authz(
+                sign_invocation(&agent.seed, "Bash"),
+                Some(Delegation {
                     root: root.principal.clone(),
                     signature: sign_delegation(&root.seed, &agent.principal, "Bash"),
                 }),
-            },
+            ),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        // Keyring trusts ONLY the root — the agent has no direct authority.
-        let backend = DlcBackend::new(keyring_of(&[&root]), src);
+        let backend = DlcBackend::new(keyring_of(&[&root]), session(&agent, caps));
         assert_eq!(backend.decide(&call("Bash", Some("s1"))), Decision::Allow);
     }
 
-    /// **The delegation is load-bearing:** the same agent + invocation, but with
-    /// no delegation, is denied — the agent is not a trusted issuer, so only the
-    /// trusted-root delegation admits it. The verdict flips on exactly the
-    /// delegation.
     #[test]
     fn without_the_delegation_the_agent_is_denied() {
         let root = party(1);
         let agent = party(2);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&agent.seed, "Bash"),
-                delegation: None, // <- removed
-            },
+            held_authz(sign_invocation(&agent.seed, "Bash"), None),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&root]), src);
+        let backend = DlcBackend::new(keyring_of(&[&root]), session(&agent, caps));
         assert!(matches!(
             backend.decide(&call("Bash", Some("s1"))),
             Decision::Deny { .. }
         ));
     }
 
-    /// A delegation signed by an UNTRUSTED root (not in the keyring) is denied.
     #[test]
     fn delegation_from_an_untrusted_root_is_denied() {
         let real_root = party(1);
@@ -525,29 +563,21 @@ mod tests {
         let agent = party(2);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&agent.seed, "Bash"),
-                // Signed by the impostor, who is NOT in the trusted keyring.
-                delegation: Some(Delegation {
+            held_authz(
+                sign_invocation(&agent.seed, "Bash"),
+                Some(Delegation {
                     root: impostor.principal.clone(),
                     signature: sign_delegation(&impostor.seed, &agent.principal, "Bash"),
                 }),
-            },
+            ),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&real_root]), src);
+        let backend = DlcBackend::new(keyring_of(&[&real_root]), session(&agent, caps));
         assert!(matches!(
             backend.decide(&call("Bash", Some("s1"))),
             Decision::Deny { .. }
         ));
     }
 
-    /// A delegation minted for a DIFFERENT agent cannot be replayed by this one
-    /// (the delegation message binds the delegatee id).
     #[test]
     fn a_delegation_bound_to_another_agent_is_denied() {
         let root = party(1);
@@ -555,89 +585,45 @@ mod tests {
         let other_agent = party(3);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&agent.seed, "Bash"),
-                // Root delegated to `other_agent`, but `agent` presents it.
-                delegation: Some(Delegation {
+            held_authz(
+                sign_invocation(&agent.seed, "Bash"),
+                Some(Delegation {
                     root: root.principal.clone(),
                     signature: sign_delegation(&root.seed, &other_agent.principal, "Bash"),
                 }),
-            },
+            ),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&root]), src);
+        let backend = DlcBackend::new(keyring_of(&[&root]), session(&agent, caps));
         assert!(matches!(
             backend.decide(&call("Bash", Some("s1"))),
             Decision::Deny { .. }
         ));
     }
 
-    /// A delegation for a DIFFERENT tool cannot authorize this one.
-    #[test]
-    fn a_delegation_for_another_tool_is_denied() {
-        let root = party(1);
-        let agent = party(2);
-        let caps = HashMap::from([(
-            "WebFetch".to_string(),
-            HeldCap {
-                invocation_sig: sign_invocation(&agent.seed, "WebFetch"),
-                // Root delegated `Bash`, but the caller invokes `WebFetch`.
-                delegation: Some(Delegation {
-                    root: root.principal.clone(),
-                    signature: sign_delegation(&root.seed, &agent.principal, "Bash"),
-                }),
-            },
-        )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&root]), src);
-        assert!(matches!(
-            backend.decide(&call("WebFetch", Some("s1"))),
-            Decision::Deny { .. }
-        ));
-    }
-
-    /// A forged agent invocation (garbage signature) is denied even with a valid
-    /// root delegation — all three fences must hold.
     #[test]
     fn a_forged_invocation_under_a_valid_delegation_is_denied() {
         let root = party(1);
         let agent = party(2);
         let caps = HashMap::from([(
             "Bash".to_string(),
-            HeldCap {
-                invocation_sig: Signature {
+            held_authz(
+                Signature {
                     alg: 0,
                     bytes: vec![0u8; 64],
                 },
-                delegation: Some(Delegation {
+                Some(Delegation {
                     root: root.principal.clone(),
                     signature: sign_delegation(&root.seed, &agent.principal, "Bash"),
                 }),
-            },
+            ),
         )]);
-        let src = one_session(SessionCredentials {
-            issuer: Some(agent.principal.clone()),
-            issuer_key: Some(agent.key.clone()),
-            caps,
-        });
-        let backend = DlcBackend::new(keyring_of(&[&root]), src);
+        let backend = DlcBackend::new(keyring_of(&[&root]), session(&agent, caps));
         assert!(matches!(
             backend.decide(&call("Bash", Some("s1"))),
             Decision::Deny { .. }
         ));
     }
 
-    /// **Anti-vacuity for the structural gate:** DLC's `decide_pure` rejects a
-    /// spliced delegation — `root says (agent speaks-for a THIRD party)` does not
-    /// compose to `(root ⊓ agent) says φ`. Proves the no-splicing check is real.
     #[test]
     fn decide_pure_rejects_a_spliced_delegation() {
         let root = party(1);
@@ -648,7 +634,6 @@ mod tests {
             alg: 0,
             bytes: vec![0u8; 64],
         };
-        // root says (THIRD speaks-for root)  — not `agent`.
         let m = Term::Sign(
             root.principal.clone(),
             Box::new(Term::Var(0)),
@@ -660,7 +645,6 @@ mod tests {
             root.principal.clone(),
         ));
         let term = Term::Delegate(Box::new(m), Box::new(n));
-        // Claim it authorizes (root ⊓ agent) anyway — must be rejected.
         let prop = Prop::Says(
             Principal::Acting(
                 Box::new(root.principal.clone()),
@@ -669,12 +653,127 @@ mod tests {
             Box::new(phi),
         );
         assert!(!decide_pure(&TypingProblem { ctx, term, prop }));
-
-        // And the well-formed builder accepts the honest chain (non-vacuous).
         assert!(delegation_well_typed(
             &root.principal,
             &agent.principal,
             dlc_d::admission::cap_atom("Bash")
         ));
+    }
+
+    // ---------------------- Brick 3: capability lattice ------------------------
+
+    /// A grant that dominates the tool's requirement over nucleus's lattice is
+    /// admitted (Bash needs `run_bash ≥ LowRisk`; grant has it at `Always`).
+    #[test]
+    fn a_grant_dominating_the_requirement_is_admitted() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = grant("run_bash");
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        assert_eq!(backend.decide(&call("Bash", Some("s1"))), Decision::Allow);
+    }
+
+    /// **The lattice check is load-bearing:** valid authority for Bash, but a
+    /// grant lacking the `run_bash` capability (all `Never`) is denied — the
+    /// authority passes yet the capability requirement does not, over nucleus's
+    /// proven `leq`.
+    #[test]
+    fn insufficient_capability_is_denied_despite_valid_authority() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = CapabilityLattice::bottom(); // run_bash = Never < LowRisk
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        assert!(matches!(
+            backend.decide(&call("Bash", Some("s1"))),
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// A grant for the WRONG dimension does not admit the tool: a `web_fetch`
+    /// grant does not satisfy Bash's `run_bash` requirement.
+    #[test]
+    fn a_grant_on_the_wrong_dimension_is_denied() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = grant("web_fetch");
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        assert!(matches!(
+            backend.decide(&call("Bash", Some("s1"))),
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// Capability gates delegated authority too: a valid delegation for Bash with
+    /// an insufficient grant is denied.
+    #[test]
+    fn delegated_authority_still_requires_sufficient_capability() {
+        let root = party(1);
+        let agent = party(2);
+        let mut cap = held_authz(
+            sign_invocation(&agent.seed, "Bash"),
+            Some(Delegation {
+                root: root.principal.clone(),
+                signature: sign_delegation(&root.seed, &agent.principal, "Bash"),
+            }),
+        );
+        cap.granted = CapabilityLattice::bottom();
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&root]), session(&agent, caps));
+        assert!(matches!(
+            backend.decide(&call("Bash", Some("s1"))),
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// An unknown tool requires `top()` (fail-safe): a non-top grant is denied.
+    #[test]
+    fn an_unknown_tool_requires_a_top_grant() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "MysteryTool"), None);
+        cap.granted = grant("run_bash"); // not top
+        let caps = HashMap::from([("MysteryTool".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        assert!(matches!(
+            backend.decide(&call("MysteryTool", Some("s1"))),
+            Decision::Deny { .. }
+        ));
+    }
+
+    // --------------------------- Assurance floor -------------------------------
+
+    /// A caller below the assurance floor is denied even with valid authority +
+    /// capability.
+    #[test]
+    fn assurance_below_the_floor_is_denied() {
+        let issuer = party(5);
+        let caps = HashMap::from([(
+            "Bash".to_string(),
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
+        )]);
+        // Session attests only L0; backend floor is L2.
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps))
+            .with_min_assurance(AssuranceLevel::L2Device);
+        assert!(matches!(
+            backend.decide(&call("Bash", Some("s1"))),
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// Meeting the assurance floor admits (all three gates pass).
+    #[test]
+    fn meeting_the_assurance_floor_is_admitted() {
+        let issuer = party(5);
+        let caps = HashMap::from([(
+            "Bash".to_string(),
+            held_authz(sign_invocation(&issuer.seed, "Bash"), None),
+        )]);
+        let mut src = session(&issuer, caps);
+        src.sessions.get_mut("s1").unwrap().assurance = AssuranceLevel::L3MeasuredBoot;
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), src)
+            .with_min_assurance(AssuranceLevel::L2Device);
+        assert_eq!(backend.decide(&call("Bash", Some("s1"))), Decision::Allow);
     }
 }

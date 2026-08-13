@@ -27,6 +27,11 @@ dlc-core = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.gi
 # Runtime signature verification of the delegation leg (brick 2): a trusted root's
 # Ed25519 delegation is checked with `verify_in_keyring`.
 dlc-crypto = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
+# nucleus's PROVEN capability lattice (the shared order DLC's Label aliases in
+# Lean — 165 lattice theorems). Public repo over https, so no credential. Brick 3
+# evaluates granted-vs-required capability with `CapabilityLattice::leq`.
+# Zero-dependency crate, so it adds no transitive weight.
+nucleus-ifc-kernel = { git = "https://github.com/coproduct-opensource/nucleus.git", rev = "7933338362cb3acb5165613ed21836b6a2aa5425" }
 
 [dev-dependencies]
 # The tests build a `ToolCall.input` JSON value. (Literal version — this crate is
