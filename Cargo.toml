@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/barbican-core", "crates/barbican-cli"]
+members = ["crates/barbican-core", "crates/barbican-cli", "crates/barbican-backend-dlc"]
 
 [workspace.package]
 version = "0.1.0"

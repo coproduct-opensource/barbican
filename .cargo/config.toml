@@ -1,0 +1,4 @@
+[net]
+# Use the git CLI so SSH auth (the delegation_calc git dep) uses the
+# developer's keys/agent, which libgit2 handles unreliably.
+git-fetch-with-cli = true
