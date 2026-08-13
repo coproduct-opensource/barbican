@@ -66,6 +66,84 @@ pub enum AssuranceLevel {
     L3MeasuredBoot = 3,
 }
 
+/// The forensic record of a checkpoint authorization — *what* admitted a call:
+/// the tool, the caller, the delegating root (if any), the granted capability,
+/// and the attested assurance. A tool-proxy binds it into a signed
+/// [`MediationReceipt`] by hashing [`AuthorityRecord::canonical_bytes`] into the
+/// receipt's existing `art12_record_hash` field, so the signed receipt attests
+/// exactly which authority the checkpoint accepted — no receipt schema change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityRecord {
+    /// The tool the call invoked.
+    pub tool: String,
+    /// The authenticated caller.
+    pub issuer: Principal,
+    /// The delegating root, for a delegated capability (brick 2); `None` for a
+    /// direct one.
+    pub delegated_by: Option<Principal>,
+    /// The capability granted to the caller (brick 3).
+    pub granted: CapabilityLattice,
+    /// The caller's attested assurance.
+    pub assurance: AssuranceLevel,
+}
+
+fn principal_id_bytes(p: &Principal) -> Vec<u8> {
+    match p {
+        // Atomic principals (SVID identities) carry a 32-byte id.
+        Principal::Atom(pid) => {
+            let mut v = vec![0u8];
+            v.extend_from_slice(&pid.0);
+            v
+        }
+        // Composite principals are marked; the checkpoint's issuer/root are atoms.
+        _ => vec![1u8],
+    }
+}
+
+impl AuthorityRecord {
+    /// A stable, domain-separated serialization of the record. The tool-proxy
+    /// hashes THIS into a receipt's `art12_record_hash`; equal records ⇒ equal
+    /// bytes, and any field change ⇒ different bytes.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut b = b"barbican/authority-record:v1\n".to_vec();
+        b.extend_from_slice(self.tool.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&principal_id_bytes(&self.issuer));
+        b.push(0);
+        match &self.delegated_by {
+            Some(root) => {
+                b.push(1);
+                b.extend_from_slice(&principal_id_bytes(root));
+            }
+            None => b.push(0),
+        }
+        b.push(0);
+        // Granted capability, canonical: `to_map` is a BTreeMap (sorted keys).
+        for (dim, level) in self.granted.to_map() {
+            b.extend_from_slice(dim.as_bytes());
+            b.push(b'=');
+            b.extend_from_slice(level.to_string().as_bytes());
+            b.push(b';');
+        }
+        b.push(0);
+        b.push(self.assurance as u8);
+        b
+    }
+}
+
+/// The composed checkpoint verdict: the harness-boundary authority + capability +
+/// assurance decision (this backend) AND the tool-proxy's information-flow (taint)
+/// verdict. `record` is present iff the FULL composition admits — the forensic
+/// record a tool-proxy binds into a [`MediationReceipt`].
+#[derive(Debug, Clone)]
+pub struct CheckpointVerdict {
+    /// The composed admit/deny.
+    pub decision: Decision,
+    /// The forensic authority record, present iff `decision` is `Allow`.
+    pub record: Option<AuthorityRecord>,
+}
+
 /// A trusted root's signed delegation of a tool capability to the caller.
 #[derive(Debug, Clone)]
 pub struct Delegation {
@@ -278,45 +356,99 @@ fn delegation_well_typed(root: &Principal, agent: &Principal, tool_atom: u32) ->
     decide_pure(&TypingProblem { ctx, term, prop })
 }
 
-impl<C: CredentialSource, P: CapabilityPolicy> PolicyBackend for DlcBackend<C, P> {
-    fn decide(&self, call: &ToolCall) -> Decision {
+impl<C: CredentialSource, P: CapabilityPolicy> DlcBackend<C, P> {
+    /// The harness-boundary verdict — assurance floor → authority (bricks 1–2) →
+    /// capability (brick 3) — plus, on admit, the forensic [`AuthorityRecord`].
+    /// [`PolicyBackend::decide`] is this without the record.
+    fn evaluate(&self, call: &ToolCall) -> (Decision, Option<AuthorityRecord>) {
         let Some(cred) = self.credentials.resolve(call) else {
-            return Decision::Deny {
-                reason: format!(
-                    "no DLC capability presented for tool `{}` (fail-closed)",
-                    call.tool
-                ),
-            };
+            return (
+                Decision::Deny {
+                    reason: format!(
+                        "no DLC capability presented for tool `{}` (fail-closed)",
+                        call.tool
+                    ),
+                },
+                None,
+            );
         };
 
         // (a) Assurance floor — the attested-identity minimum.
         if cred.assurance < self.min_assurance {
-            return Decision::Deny {
-                reason: format!(
-                    "attested assurance {:?} is below the required floor {:?}",
-                    cred.assurance, self.min_assurance
-                ),
-            };
+            return (
+                Decision::Deny {
+                    reason: format!(
+                        "attested assurance {:?} is below the required floor {:?}",
+                        cred.assurance, self.min_assurance
+                    ),
+                },
+                None,
+            );
         }
 
         // (b) Authority — a valid direct or delegated capability (bricks 1–2).
         if let Err(reason) = self.authorize(&cred, &call.tool) {
-            return Decision::Deny { reason };
+            return (Decision::Deny { reason }, None);
         }
 
         // (c) Capability — the granted label dominates the tool's requirement over
         // nucleus's proven CapabilityLattice (brick 3).
         let required = self.policy.required(&call.tool);
         if !required.leq(&cred.granted) {
-            return Decision::Deny {
-                reason: format!(
-                    "granted capability does not satisfy the requirement for `{}` (lattice)",
-                    call.tool
-                ),
-            };
+            return (
+                Decision::Deny {
+                    reason: format!(
+                        "granted capability does not satisfy the requirement for `{}` (lattice)",
+                        call.tool
+                    ),
+                },
+                None,
+            );
         }
 
-        Decision::Allow
+        let record = AuthorityRecord {
+            tool: call.tool.clone(),
+            issuer: cred.issuer.clone(),
+            delegated_by: cred.delegation.as_ref().map(|d| d.root.clone()),
+            granted: cred.granted.clone(),
+            assurance: cred.assurance,
+        };
+        (Decision::Allow, Some(record))
+    }
+
+    /// **The composed checkpoint (brick 4).** Combine this backend's
+    /// authority+capability+assurance verdict with the tool-proxy's
+    /// information-flow (taint) verdict: admit iff BOTH admit. On admit, returns
+    /// the forensic [`AuthorityRecord`] the tool-proxy binds into a
+    /// [`MediationReceipt`]'s `art12_record_hash` (existing schema — no
+    /// wire-format change). The IFC-flow verdict is the tool-proxy's, because it
+    /// needs the session's accumulated taint this boundary does not hold.
+    pub fn checkpoint(&self, call: &ToolCall, ifc_flow_admits: bool) -> CheckpointVerdict {
+        match self.evaluate(call) {
+            (Decision::Allow, record) if ifc_flow_admits => CheckpointVerdict {
+                decision: Decision::Allow,
+                record,
+            },
+            (Decision::Allow, _) => CheckpointVerdict {
+                decision: Decision::Deny {
+                    reason: format!(
+                        "information-flow verdict from the tool-proxy denied `{}`",
+                        call.tool
+                    ),
+                },
+                record: None,
+            },
+            (deny, _) => CheckpointVerdict {
+                decision: deny,
+                record: None,
+            },
+        }
+    }
+}
+
+impl<C: CredentialSource, P: CapabilityPolicy> PolicyBackend for DlcBackend<C, P> {
+    fn decide(&self, call: &ToolCall) -> Decision {
+        self.evaluate(call).0
     }
 }
 
@@ -775,5 +907,72 @@ mod tests {
         let backend = DlcBackend::new(keyring_of(&[&issuer]), src)
             .with_min_assurance(AssuranceLevel::L2Device);
         assert_eq!(backend.decide(&call("Bash", Some("s1"))), Decision::Allow);
+    }
+
+    // -------------------- Brick 4: composed checkpoint -------------------------
+
+    /// The checkpoint admits only when BOTH the authority+capability+assurance
+    /// verdict AND the tool-proxy IFC-flow verdict admit; the forensic record is
+    /// present exactly then.
+    #[test]
+    fn checkpoint_requires_both_authority_and_ifc_flow() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = grant("run_bash");
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+
+        let admit = backend.checkpoint(&call("Bash", Some("s1")), true);
+        assert_eq!(admit.decision, Decision::Allow);
+        assert!(admit.record.is_some());
+
+        let flow_denied = backend.checkpoint(&call("Bash", Some("s1")), false);
+        assert!(matches!(flow_denied.decision, Decision::Deny { .. }));
+        assert!(flow_denied.record.is_none());
+    }
+
+    /// When authority fails, the checkpoint denies regardless of the IFC-flow
+    /// verdict, and yields no record.
+    #[test]
+    fn checkpoint_denies_when_authority_fails_even_if_flow_admits() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = grant("run_bash");
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        // Holds no capability for WebFetch, yet the flow verdict admits.
+        let v = backend.checkpoint(&call("WebFetch", Some("s1")), true);
+        assert!(matches!(v.decision, Decision::Deny { .. }));
+        assert!(v.record.is_none());
+    }
+
+    /// The forensic record captures the admitting authority, and its canonical
+    /// bytes are deterministic and change with the decision — so a receipt's
+    /// `art12_record_hash` binds the specific authorization.
+    #[test]
+    fn authority_record_binds_the_decision() {
+        let issuer = party(5);
+        let mut cap = held_authz(sign_invocation(&issuer.seed, "Bash"), None);
+        cap.granted = grant("run_bash");
+        let caps = HashMap::from([("Bash".to_string(), cap)]);
+        let backend = DlcBackend::new(keyring_of(&[&issuer]), session(&issuer, caps));
+        let rec = backend
+            .checkpoint(&call("Bash", Some("s1")), true)
+            .record
+            .expect("admit yields a record");
+        assert_eq!(rec.tool, "Bash");
+        assert_eq!(rec.issuer, issuer.principal);
+        assert!(rec.delegated_by.is_none());
+
+        // Deterministic.
+        assert_eq!(rec.canonical_bytes(), rec.canonical_bytes());
+        // A different granted capability => different bytes (anti-vacuity).
+        let mut other = rec.clone();
+        other.granted = grant("web_fetch");
+        assert_ne!(rec.canonical_bytes(), other.canonical_bytes());
+        // A delegated record differs from a direct one.
+        let mut deleg = rec.clone();
+        deleg.delegated_by = Some(party(1).principal);
+        assert_ne!(rec.canonical_bytes(), deleg.canonical_bytes());
     }
 }
