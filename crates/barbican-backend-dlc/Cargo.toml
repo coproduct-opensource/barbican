@@ -1,0 +1,25 @@
+[package]
+name = "barbican-backend-dlc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A barbican PolicyBackend that adjudicates agent tool calls via DLC's machine-checked capability admission (dlc_d::admission::decide, backed by the admit_joint theorem)."
+
+[dependencies]
+barbican-core = { path = "../barbican-core" }
+# The DLC seam, pinned as a git dep on the canonical delegation_calc repo (no
+# sibling-checkout assumption — a standalone barbican clone resolves it). dlc-d
+# re-exports `admission::{decide, cap_atom}`; dlc-core carries the KeyRing /
+# Principal / Signature vocabulary. Both point at the same repo+rev so Cargo
+# unifies them to one checkout. Bump the rev deliberately when the seam changes.
+dlc-d = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
+dlc-core = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
+# Runtime signature verification of the delegation leg (brick 2): a trusted root's
+# Ed25519 delegation is checked with `verify_in_keyring`.
+dlc-crypto = { git = "ssh://git@github.com/coproduct-opensource/delegation_calc.git", rev = "eacfe83263c3795962f46485099cce5fc723ca54" }
+
+[dev-dependencies]
+# The tests build a `ToolCall.input` JSON value.
+serde_json = { workspace = true }
